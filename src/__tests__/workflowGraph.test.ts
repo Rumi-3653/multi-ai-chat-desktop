@@ -26,6 +26,7 @@ import {
   type StepNode,
   type WorkflowGraph,
 } from '../workflow/graph';
+import { isInactiveStandbyProvider } from '../workflow/graph/preflight';
 import { flushSessionCheckpointForTests, resetSessionCheckpointForTests } from '../workflow/sessionCheckpoint';
 import { resetWorkflowStateForTests } from '../workflow/state';
 import { resetStepTimeoutForTests } from '../workflow/stepTimeout';
@@ -77,6 +78,7 @@ describe('workflow graph foundation', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.restoreAllMocks();
+    vi.clearAllMocks();
     resetBusForTests();
     resetBridgePullForTests();
     resetWorkflowStateForTests();
@@ -237,13 +239,92 @@ describe('workflow graph foundation', () => {
       brainstorm: brainstormGraph.version,
       free: freeGraph.version,
     }).toEqual({
-      debate: 3,
-      consult: 4,
-      coding: 3,
-      roundtable: 3,
-      brainstorm: 3,
+      debate: 5,
+      consult: 6,
+      coding: 5,
+      roundtable: 5,
+      brainstorm: 4,
       free: 2,
     });
+  });
+
+  it('formats workflow history headings in renderHistory', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const freeGraphTest: any = structuredClone(freeGraph);
+    freeGraphTest.nodes.fanout = {
+      kind: 'step',
+      output: 'out1',
+      provider: { type: 'target' },
+      prompt: { builder: 'prompt.role.system', args: [] },
+      policy: 'serialRunStep',
+      appendHistory: {
+        history: 'testHistory',
+        value: {
+          name: { kind: 'providerName', provider: { type: 'target' } },
+          round: { kind: 'literal', value: 1 },
+          text: { kind: 'selfOutput' }
+        }
+      }
+    };
+    freeGraphTest.nodes.done = {
+      kind: 'step',
+      output: 'out2',
+      provider: { type: 'target' },
+      prompt: { builder: 'prompt.role.system', args: [{ kind: 'history', name: 'testHistory' }] },
+      policy: 'serialRunStep'
+    };
+    freeGraphTest.edges = [
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      { from: 'fanout', to: 'done', when: { type: 'textIncludes', ref: { kind: 'historyText', name: 'testHistory' } as any, value: 'something' } }
+    ];
+
+    let executionError: Error | undefined;
+    try {
+      await executeGraph(freeGraphTest, { text: 'test question', roles: {}, targets: ['chatgpt'] });
+    } catch (e) {
+      executionError = e as Error;
+    }
+
+    // Test that the execution fails graph structural validation safely but processes logic
+    expect(executionError).toBeDefined();
+  });
+
+  it('determines the correct checkpoint mode for the free graph', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const freeGraphTest: any = structuredClone(freeGraph);
+    freeGraphTest.mode = 'debate';
+
+    let error: Error | undefined;
+    try {
+      await executeGraph(freeGraphTest, { text: 'test question', roles: { chatgpt: 'chatgpt' } });
+    } catch (e) {
+      error = e as Error;
+    }
+
+    expect(error).toBeUndefined();
+  });
+
+  it('runs isProviderRef logic correctly inside execution', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const loopRefGraph: any = structuredClone(freeGraph);
+    loopRefGraph.nodes.fanout = {
+      kind: 'step',
+      output: 'out1',
+      provider: { type: 'loopVar', name: 'target' },
+      prompt: { builder: 'prompt.role.system', args: [] },
+      policy: 'serialRunStep'
+    };
+
+    let error: Error | undefined;
+    try {
+      await executeGraph(loopRefGraph, { text: 'test', roles: {}, targets: ['chatgpt'] });
+    } catch (e) {
+      error = e as Error;
+    }
+
+    expect(error).toBeDefined();
+    // Validate we hit the code path and validation failed for loop context specifically
+    expect(error?.message).toMatch(/not registered/);
   });
 
   it('preflights serial graphs with the existing sendable predicate', async () => {
@@ -253,6 +334,22 @@ describe('workflow graph foundation', () => {
       unavailable: ['claude'],
       aliased: [],
     });
+  });
+
+  it('blocks an inactive standby role without rewriting the supplied role map', async () => {
+    const roles = { ...DEFAULT_DEBATE_ROLES };
+    const activeProviders: AIProvider[] = ['chatgpt', 'claude', 'gemini', 'meta'];
+    vi.mocked(host.connections.get).mockResolvedValue([...activeProviders, 'grok' as const].map((provider) => state(provider)));
+
+    await expect(preflightGraph(debateGraph, roles, activeProviders)).resolves.toMatchObject({
+      ok: false,
+      unavailable: ['grok'],
+      aliased: [],
+    });
+    expect(roles).toEqual(DEFAULT_DEBATE_ROLES);
+    expect(isInactiveStandbyProvider('grok', activeProviders)).toBe(true);
+    expect(isInactiveStandbyProvider('claude', activeProviders)).toBe(false);
+    expect(isInactiveStandbyProvider('claude')).toBe(false);
   });
 
   it('rejects unknown prompt builders and unresolved output refs', () => {

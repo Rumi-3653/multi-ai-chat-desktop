@@ -71,7 +71,7 @@ static REFRESH_LOCK: OnceLock<tauri::async_runtime::Mutex<()>> = OnceLock::new()
 
 const ADAPTER_FETCH_CAP: usize = 64 * 1024;
 const DEFAULT_ADAPTER_BASE: &str =
-    "https://raw.githubusercontent.com/teddashh/multi-ai-chat-desktop/main/adapters";
+    "https://raw.githubusercontent.com/TED-H-com/multi-ai-chat-desktop/main/adapters";
 
 fn overrides() -> &'static RwLock<HashMap<String, Adapter>> {
     OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
@@ -147,8 +147,9 @@ pub async fn open_adapter_issue(
 ) -> Result<(), String> {
     crate::webviews::ensure_control_webview(&webview)?;
     let title = format!("[adapter-broken] {provider}");
-    let mut url = tauri::Url::parse("https://github.com/teddashh/multi-ai-chat-desktop/issues/new")
-        .map_err(|error| error.to_string())?;
+    let mut url =
+        tauri::Url::parse("https://github.com/TED-H-com/multi-ai-chat-desktop/issues/new")
+            .map_err(|error| error.to_string())?;
     url.query_pairs_mut()
         .append_pair("labels", "adapter-broken")
         .append_pair("title", &title)
@@ -183,7 +184,7 @@ pub(crate) fn get_adapter(provider: &str) -> Result<Adapter, String> {
 }
 
 pub(crate) fn all_provider_states() -> Vec<String> {
-    let mut providers = vec!["chatgpt", "claude", "gemini", "grok"]
+    let mut providers = vec!["chatgpt", "claude", "gemini", "grok", "meta"]
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
@@ -212,6 +213,7 @@ fn init_adapters() {
         ("claude", include_str!("../../adapters/claude.json")),
         ("gemini", include_str!("../../adapters/gemini.json")),
         ("grok", include_str!("../../adapters/grok.json")),
+        ("meta", include_str!("../../adapters/meta.json")),
     ] {
         match serde_json::from_str::<Adapter>(text)
             .map_err(|error| error.to_string())
@@ -537,7 +539,7 @@ fn apply_decision(fetched: u32, current: u32, allow_downgrade: bool) -> Option<&
 }
 
 fn url_matches(pattern: &str, url: &tauri::Url) -> bool {
-    if url.scheme() != "https" {
+    if !plain_https_url(url) {
         return false;
     }
     if let Some(prefix) = pattern.strip_suffix("/*") {
@@ -551,6 +553,13 @@ fn url_matches(pattern: &str, url: &tauri::Url) -> bool {
                 && path_matches_prefix(expected.path(), url.path())
         })
     }
+}
+
+fn plain_https_url(url: &tauri::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
 }
 
 fn path_matches_prefix(expected: &str, actual: &str) -> bool {
@@ -704,7 +713,7 @@ pub async fn refresh_all_adapters(app: tauri::AppHandle, allow_downgrade: bool) 
 }
 
 fn login_url_matches(login: &str, url: &tauri::Url) -> bool {
-    if url.scheme() != "https" {
+    if !plain_https_url(url) {
         return false;
     }
     tauri::Url::parse(login).ok().is_some_and(|expected| {
@@ -733,7 +742,7 @@ mod tests {
         assert!(!hosts.contains(&"auth.openai.com".to_string()));
         assert!(!hosts.contains(&"auth0.openai.com".to_string()));
 
-        for provider in ["chatgpt", "claude", "gemini", "grok"] {
+        for provider in ["chatgpt", "claude", "gemini", "grok", "meta"] {
             assert!(!app_hosts_for_provider(provider).unwrap().is_empty());
         }
     }
@@ -899,6 +908,13 @@ mod tests {
             ("grok", "https://auth.grokipedia.com/login"),
             ("grok", "https://gsi.google.com/client"),
             ("grok", "https://www.google.com/accounts/ServiceLogin"),
+            ("meta", "https://auth.meta.com/login"),
+            ("meta", "https://auth.meta.ai/login"),
+            ("meta", "https://www.facebook.com/login.php"),
+            ("meta", "https://m.facebook.com/login.php"),
+            ("meta", "https://facebook.com/login"),
+            ("meta", "https://www.instagram.com/accounts/login"),
+            ("meta", "https://instagram.com/accounts/login"),
         ] {
             let url = tauri::Url::parse(value).unwrap();
             assert!(
@@ -924,6 +940,9 @@ mod tests {
             ("grok", "https://auth.grokipedia.com.evil.net/"),
             ("grok", "https://auth.grokusercontent.com.evil.net/"),
             ("grok", "https://auth.grok.com.evil.net/"),
+            ("grok", "https://auth.x.ai/oauth/authorize"),
+            ("grok", "https://auth.x.ai.evil.net/"),
+            ("grok", "http://auth.x.ai/"),
             ("gemini", "https://www.google.com/search"),
             ("gemini", "https://www.google.com/sorryevil"),
             ("gemini", "https://www.google.com.evil.net/sorry"),
@@ -931,6 +950,15 @@ mod tests {
             ("chatgpt", "https://www.google.com/sorry/index"),
             ("claude", "https://www.google.com/sorry/index"),
             ("grok", "https://www.google.com/sorry/index"),
+            ("meta", "https://auth.meta.com.evil.net/login"),
+            ("meta", "https://auth.meta.ai.evil.net/login"),
+            ("meta", "http://auth.meta.com/login"),
+            ("meta", "https://auth.meta.com:8443/login"),
+            ("meta", "https://user:pass@auth.meta.com/login"),
+            ("meta", "http://www.facebook.com/login"),
+            ("meta", "https://www.facebook.com.evil.net/login"),
+            ("meta", "https://facebook.com.evil.net/login"),
+            ("meta", "https://www.instagram.com.evil.net/accounts/login"),
         ] {
             let url = tauri::Url::parse(value).unwrap();
             assert!(
@@ -979,6 +1007,12 @@ mod tests {
                 "https://grok.com/chat/123",
                 "http://grok.com/chat/123",
             ),
+            (
+                "meta",
+                "https://www.meta.ai",
+                "https://www.meta.ai/chat/123",
+                "http://www.meta.ai/chat/123",
+            ),
         ] {
             let login = tauri::Url::parse(login).unwrap();
             assert!(
@@ -1001,10 +1035,62 @@ mod tests {
     }
 
     #[test]
+    fn meta_initial_seed_is_registered_and_keeps_navigation_narrow() {
+        let meta = adapters().get("meta").expect("Meta adapter is bundled");
+        assert_eq!(meta.display_name, "Meta AI");
+        assert_eq!(meta.adapter_version, 3);
+        assert_eq!(meta.urls.app, "https://www.meta.ai");
+        assert_eq!(meta.urls.login, "https://www.meta.ai");
+        assert_eq!(
+            meta.urls.match_patterns,
+            vec!["www.meta.ai/*".to_string(), "meta.ai/*".to_string()]
+        );
+        assert_eq!(
+            meta.urls.sso_match,
+            vec![
+                "auth.meta.com/*".to_string(),
+                "auth.meta.ai/*".to_string(),
+                "www.facebook.com/*".to_string(),
+                "m.facebook.com/*".to_string(),
+                "facebook.com/*".to_string(),
+                "www.instagram.com/*".to_string(),
+                "instagram.com/*".to_string(),
+            ]
+        );
+        let hosts = app_hosts_for_provider("meta").unwrap();
+        assert!(hosts.contains(&"www.meta.ai".to_string()));
+        assert!(hosts.contains(&"meta.ai".to_string()));
+        assert!(!hosts.contains(&"www.facebook.com".to_string()));
+        assert!(!hosts.contains(&"facebook.com".to_string()));
+        assert!(!hosts.contains(&"instagram.com".to_string()));
+
+        for value in [
+            "https://www.meta.ai/",
+            "https://www.meta.ai/chat/123?source=history",
+            "https://meta.ai/",
+            "https://meta.ai/chat/123",
+        ] {
+            let url = tauri::Url::parse(value).unwrap();
+            assert!(url_allowed_for_provider("meta", &url).unwrap(), "{value}");
+        }
+
+        for value in [
+            "https://meta.ai.evil.net/",
+            "https://www.meta.ai.evil.net/",
+            "http://www.meta.ai/",
+            "https://www.meta.ai:8443/",
+            "https://user:pass@www.meta.ai/",
+        ] {
+            let url = tauri::Url::parse(value).unwrap();
+            assert!(!url_allowed_for_provider("meta", &url).unwrap(), "{value}");
+        }
+    }
+
+    #[test]
     fn source_url_defaults_to_repo() {
         assert_eq!(
             build_source_url(None, "chatgpt").unwrap(),
-            "https://raw.githubusercontent.com/teddashh/multi-ai-chat-desktop/main/adapters/chatgpt.json"
+            "https://raw.githubusercontent.com/TED-H-com/multi-ai-chat-desktop/main/adapters/chatgpt.json"
         );
     }
 

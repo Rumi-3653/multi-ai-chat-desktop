@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
+import { AI_PROVIDERS } from '../../shared/constants';
+import type { AIProvider } from '../../shared/types';
 import type { Locale } from '../i18n/resolve';
 import { formatI18n, t } from '../i18n/t';
-import type { StepTimeoutAction } from '../workflow/stepTimeout';
+import type { StepRecoveryDetail, StepRecoveryFailureKind, StepTimeoutAction } from '../workflow/stepTimeout';
 import { chooseTimeoutDialogAction } from './timeoutActions';
 import { ModalDialog } from './ModalDialog';
 
@@ -9,6 +11,9 @@ export interface StepTimeoutDialogState {
   provider: string;
   remainingMs: number;
   timedOut: boolean;
+  requestId?: number;
+  failureKind?: StepRecoveryFailureKind;
+  recoveryDetail?: StepRecoveryDetail;
 }
 
 export function StepTimeoutDialog({
@@ -41,8 +46,18 @@ export function StepTimeoutDialog({
   }
 
   const choose = (action: StepTimeoutAction) => {
-    chooseTimeoutDialogAction(action, onClose);
+    chooseTimeoutDialogAction(action, onClose, event.requestId);
   };
+  const isProviderError = event.failureKind === 'provider-error';
+  const isPageReloaded = isProviderError && event.recoveryDetail === 'provider-page-reloaded';
+  const titleKey = isProviderError ? 'stepTimeout.providerErrorTitle' : 'stepTimeout.title';
+  const descriptionKey = isPageReloaded
+    ? 'workflow.providerPageReloaded'
+    : isProviderError
+      ? 'stepTimeout.providerErrorDescription'
+      : 'stepTimeout.description';
+  const providerLabel =
+    isPageReloaded && event.provider in AI_PROVIDERS ? AI_PROVIDERS[event.provider as AIProvider].name : event.provider;
 
   return (
     <ModalDialog
@@ -51,9 +66,9 @@ export function StepTimeoutDialog({
       onEscape={() => choose('cancel')}
       panelClassName="w-full max-w-sm rounded-lg border border-amber-300 bg-white p-4 shadow-xl dark:border-amber-700 dark:bg-zinc-950"
     >
-        <h2 id="step-timeout-title" className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{t('stepTimeout.title', locale)}</h2>
+        <h2 id="step-timeout-title" className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{t(titleKey, locale)}</h2>
         <p id="step-timeout-description" className="mt-2 text-sm text-zinc-700 dark:text-zinc-300">
-          {formatI18n(t('stepTimeout.description', locale), { provider: event.provider })}
+          {formatI18n(t(descriptionKey, locale), { provider: providerLabel })}
         </p>
         <div className="mt-4 flex gap-2">
           <button type="button" className="border border-emerald-300 dark:border-emerald-700 px-3 py-2 text-xs hover:bg-emerald-100 dark:hover:bg-emerald-950" onClick={() => choose('retry')}>

@@ -23,6 +23,7 @@ vi.mock('../host', () => ({
     },
     provider: {
       send: vi.fn(),
+      stop: vi.fn(() => Promise.resolve()),
       eval: vi.fn(),
       evalWithCallback: vi.fn(),
     },
@@ -71,6 +72,7 @@ function adapterUpdate(provider: AIProvider, adapterVersion: number): BridgeMess
 describe('workflow execution snapshots', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.clearAllMocks();
     resetBusForTests();
     resetAdapterVersionsForTests();
     resetBridgePullForTests();
@@ -121,7 +123,7 @@ describe('workflow execution snapshots', () => {
     expect(getCurrentSnapshot()).toBeUndefined();
     expect(snapshot).toMatchObject({
       graphId: 'debate',
-      graphVersion: 3,
+      graphVersion: 5,
       appVersion: '1.0.2-test',
       roleMap: DEFAULT_DEBATE_ROLES,
       redactionTier: 'full-local',

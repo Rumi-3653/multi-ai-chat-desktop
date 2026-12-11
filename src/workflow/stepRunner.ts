@@ -1,13 +1,22 @@
 import type { AIProvider } from '../../shared/types';
 import { resetProviderPullState } from '../bridge/pull';
 import { abortWorkflow, checkAborted, getInFlightProviders, onWorkflowAbort, stopProvider } from './cancel';
-import { isRetryableSendRejection, providerResponseError, ProviderResponseError } from './providerResponse';
+import {
+  isProviderPageReloadedError,
+  isRetryableSendRejection,
+  providerResponseError,
+  ProviderResponseError,
+} from './providerResponse';
 import { sendAndWait } from './sendAndWait';
 import { SKIP_RESPONSE } from './state';
 import { awaitStepTimeoutAction, emitCountdown } from './stepTimeout';
 import { tearDownWaiters } from './teardown';
 
 export const SEND_REJECTION_RETRY_DELAY_MS = 1_500;
+
+export interface RunStepOptions {
+  recoverProviderErrors?: boolean;
+}
 
 function waitForSendRetry(): Promise<void> {
   checkAborted();
@@ -24,7 +33,12 @@ function waitForSendRetry(): Promise<void> {
   });
 }
 
-export async function runStep(provider: AIProvider, prompt: string, reservedTurn?: number): Promise<{ response: string; turn: number }> {
+export async function runStep(
+  provider: AIProvider,
+  prompt: string,
+  reservedTurn?: number,
+  options: RunStepOptions = {},
+): Promise<{ response: string; turn: number }> {
   let sendRejectionRetries = 0;
   for (;;) {
     checkAborted();
@@ -41,9 +55,10 @@ export async function runStep(provider: AIProvider, prompt: string, reservedTurn
       throw responseError;
     } catch (error) {
       checkAborted();
-      if (error instanceof ProviderResponseError) throw error;
-      emitCountdown(provider, 0, true);
-      const action = await awaitStepTimeoutAction();
+      if (error instanceof ProviderResponseError && options.recoverProviderErrors !== true) throw error;
+      const failureKind = error instanceof ProviderResponseError ? 'provider-error' : 'timeout';
+      const recoveryDetail = isProviderPageReloadedError(error) ? 'provider-page-reloaded' : undefined;
+      const action = await awaitStepTimeoutAction(provider, failureKind, recoveryDetail);
       if (action === 'retry') {
         await stopProvider(provider);
         resetProviderPullState(provider);

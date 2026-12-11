@@ -17,8 +17,8 @@ import {
 import { onBridgeMessage } from '../bridge/bus';
 import {
   AWAITING_ABSOLUTE_MAX_MS,
-  AWAITING_MAX_MS,
   handleTitleMessage,
+  onProviderBootRotation,
   parsePullResult,
   pullProvider,
   pullWithRetry,
@@ -34,6 +34,7 @@ vi.mock('../host', () => ({
     provider: {
       evalWithCallback: vi.fn(),
       eval: vi.fn(),
+      stop: vi.fn(() => Promise.resolve()),
     },
     bridge: {
       subscribeTitle: vi.fn(),
@@ -56,6 +57,7 @@ function collectMessages() {
 describe('pull transport', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.clearAllMocks();
     vi.useRealTimers();
     resetBridgePullForTests();
     vi.mocked(host.provider.eval).mockResolvedValue(undefined);
@@ -86,7 +88,7 @@ describe('pull transport', () => {
     await pullProvider(provider);
     cleanup();
     expect(messages.filter((msg) => msg.transport === 'pull').map((msg) => msg.mid)).toEqual([1, 2]);
-    expect(host.provider.eval).toHaveBeenCalledWith(provider, 'window.__MAC_BRIDGE__ && window.__MAC_BRIDGE__.ackBulk(2);');
+    expect(host.provider.eval).toHaveBeenCalledWith(provider, 'window.__MAC_BRIDGE__ && window.__MAC_BRIDGE__.bootId === "dedup" && window.__MAC_BRIDGE__.ackBulk(2);');
   });
 
   it('drops old-boot batches after title traffic establishes the active boot', async () => {
@@ -122,6 +124,44 @@ describe('pull transport', () => {
     expect(messages.filter((msg) => msg.transport === 'pull' && msg.bootId === 'retry').map((msg) => msg.mid)).toEqual([1]);
   });
 
+  it('fires the boot-rotation listener once when a new bootId checks in after reset', () => {
+    const rotations = vi.fn();
+    const unsubscribe = onProviderBootRotation(rotations);
+    try {
+      handleTitleMessage({ v: 1, action: 'STATUS_REPORT', provider, bootId: 'a', seq: 1, transport: 'title' });
+      resetProviderBootState(provider);
+      handleTitleMessage({ v: 1, action: 'STATUS_REPORT', provider, bootId: 'b', seq: 1, transport: 'title' });
+      expect(rotations).toHaveBeenCalledTimes(1);
+      expect(rotations).toHaveBeenCalledWith(provider);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('does not fire the boot-rotation listener when the same bootId checks in after reset', () => {
+    const rotations = vi.fn();
+    const unsubscribe = onProviderBootRotation(rotations);
+    try {
+      handleTitleMessage({ v: 1, action: 'STATUS_REPORT', provider, bootId: 'a', seq: 1, transport: 'title' });
+      resetProviderBootState(provider);
+      handleTitleMessage({ v: 1, action: 'STATUS_REPORT', provider, bootId: 'a', seq: 2, transport: 'title' });
+      expect(rotations).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('does not fire the boot-rotation listener for the first boot the host sees', () => {
+    const rotations = vi.fn();
+    const unsubscribe = onProviderBootRotation(rotations);
+    try {
+      handleTitleMessage({ v: 1, action: 'STATUS_REPORT', provider, bootId: 'a', seq: 1, transport: 'title' });
+      expect(rotations).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('marks degraded after retry failure, no-ops while degraded, and recovers on new bootId', async () => {
     const { messages, cleanup } = collectMessages();
     vi.mocked(host.provider.evalWithCallback).mockRejectedValue(new Error('timeout'));
@@ -133,6 +173,27 @@ describe('pull transport', () => {
     expect(vi.mocked(host.provider.evalWithCallback).mock.calls.length).toBe(callsAfterDegrade);
     expect(messages.some((msg) => msg.transport === 'local' && msg.payload && (msg.payload as { bridge?: string }).bridge === 'degraded')).toBe(true);
     expect(messages.some((msg) => msg.transport === 'local' && msg.payload && (msg.payload as { bridge?: string }).bridge === 'ok')).toBe(true);
+  });
+
+  it('marks degraded after two unparseable pulls without stopping the provider or forging DONE', async () => {
+    vi.useFakeTimers();
+    const { messages, cleanup } = collectMessages();
+    vi.mocked(host.provider.evalWithCallback).mockResolvedValue('not-json');
+
+    const pull = pullProvider('claude');
+    await vi.advanceTimersByTimeAsync(1_000);
+    await pull;
+    cleanup();
+
+    expect(host.provider.evalWithCallback).toHaveBeenCalledTimes(2);
+    expect(host.provider.stop).not.toHaveBeenCalled();
+    expect(messages).toContainEqual(expect.objectContaining({
+      action: 'STATUS_REPORT',
+      provider: 'claude',
+      payload: { bridge: 'degraded', reason: 'pull_failed' },
+      transport: 'local',
+    }));
+    expect(messages.some((msg) => msg.action === 'RESPONSE_DONE')).toBe(false);
   });
 
   it('bulkReady title hints trigger a pull', async () => {
@@ -195,34 +256,131 @@ describe('pull transport', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     cleanup();
     expect(vi.mocked(host.provider.evalWithCallback).mock.calls.length).toBeGreaterThan(callsBeforeWatchdog);
+    expect(host.provider.stop).toHaveBeenCalledWith('grok');
     expect(messages.some((msg) => msg.transport === 'local' && msg.action === 'RESPONSE_DONE' && msg.payload === '[Error: bridge degraded]')).toBe(true);
   });
 
-  it('uses provider thinking as activity but still degrades after the absolute cap', async () => {
+  it('still publishes a doneReady-watchdog DONE when best-effort provider stop fails', async () => {
+    vi.useFakeTimers();
+    const { messages, cleanup } = collectMessages();
+    setProviderAwaiting(provider, true);
+    vi.mocked(host.provider.evalWithCallback).mockResolvedValue(JSON.stringify([]));
+    vi.mocked(host.provider.stop).mockRejectedValueOnce(new Error('provider eval failed'));
+    handleTitleMessage({
+      v: 1,
+      action: 'STATUS_REPORT',
+      provider,
+      bootId: 'done-stop-failure',
+      seq: 1,
+      payload: { bulkReady: 1, doneReady: true },
+      transport: 'title',
+    });
+    await Promise.resolve();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await Promise.resolve();
+    cleanup();
+
+    expect(host.provider.stop).toHaveBeenCalledWith(provider);
+    expect(messages).toContainEqual(expect.objectContaining({
+      action: 'RESPONSE_DONE',
+      provider,
+      payload: '[Error: bridge degraded]',
+      transport: 'local',
+    }));
+  });
+
+  it('does not release the waiter until a doneReady-watchdog page generation has stopped', async () => {
+    vi.useFakeTimers();
+    const { messages, cleanup } = collectMessages();
+    let releaseStop: (() => void) | undefined;
+    vi.mocked(host.provider.stop).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    }));
+    vi.mocked(host.provider.evalWithCallback).mockResolvedValue(JSON.stringify([]));
+    setProviderAwaiting(provider, true);
+    handleTitleMessage({
+      v: 1,
+      action: 'STATUS_REPORT',
+      provider,
+      bootId: 'done-stop-pending',
+      seq: 1,
+      payload: { bulkReady: 1, doneReady: true },
+      transport: 'title',
+    });
+    await Promise.resolve();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await Promise.resolve();
+
+    expect(host.provider.stop).toHaveBeenCalledWith(provider);
+    expect(messages.some((message) => message.action === 'RESPONSE_DONE')).toBe(false);
+
+    releaseStop?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    cleanup();
+    expect(messages).toContainEqual(expect.objectContaining({
+      action: 'RESPONSE_DONE',
+      provider,
+      payload: '[Error: bridge degraded]',
+      transport: 'local',
+    }));
+  });
+
+  it('does not deliver an old doneReady-watchdog DONE into a newer awaiting generation', async () => {
+    vi.useFakeTimers();
+    const { messages, cleanup } = collectMessages();
+    let releaseStop: (() => void) | undefined;
+    vi.mocked(host.provider.stop).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    }));
+    vi.mocked(host.provider.evalWithCallback).mockResolvedValue(JSON.stringify([]));
+    setProviderAwaiting(provider, true);
+    handleTitleMessage({
+      v: 1,
+      action: 'STATUS_REPORT',
+      provider,
+      bootId: 'old-done-watchdog',
+      seq: 1,
+      payload: { bulkReady: 1, doneReady: true },
+      transport: 'title',
+    });
+    await Promise.resolve();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await Promise.resolve();
+    expect(host.provider.stop).toHaveBeenCalledWith(provider);
+
+    // The old turn completes through another path while stop is in flight, then the workflow
+    // begins a new turn for the same provider.
+    setProviderAwaiting(provider, false);
+    setProviderAwaiting(provider, true);
+    releaseStop?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    cleanup();
+    expect(messages.some(
+      (message) => message.transport === 'local' && message.action === 'RESPONSE_DONE',
+    )).toBe(false);
+  });
+
+  it('leaves successful empty pulls pending past the former inactivity and absolute caps', async () => {
     vi.useFakeTimers();
     const { messages, cleanup } = collectMessages();
     setProviderAwaiting(provider, true);
     vi.mocked(host.provider.evalWithCallback).mockResolvedValue(JSON.stringify([]));
 
-    const startedAt = Date.now();
-    for (let heartbeat = 1; heartbeat <= 6; heartbeat += 1) {
-      await vi.advanceTimersByTimeAsync(AWAITING_MAX_MS - 1_000);
-      handleTitleMessage({
-        v: 1,
-        action: 'STATUS_REPORT',
-        provider,
-        bootId: 'long-task',
-        seq: heartbeat,
-        payload: { dom: 'ready', thinking: true },
-        transport: 'title',
-      });
-    }
-
-    expect(messages.some((msg) => msg.transport === 'local' && msg.payload === '[Error: bridge degraded]')).toBe(false);
-    const remaining = AWAITING_ABSOLUTE_MAX_MS - (Date.now() - startedAt);
-    await vi.advanceTimersByTimeAsync(remaining + POLL_PULL_MS + 1);
+    await vi.advanceTimersByTimeAsync(AWAITING_ABSOLUTE_MAX_MS + POLL_PULL_MS + 1);
     cleanup();
-    expect(messages.some((msg) => msg.transport === 'local' && msg.payload === '[Error: bridge degraded]')).toBe(true);
+
+    expect(host.provider.evalWithCallback).toHaveBeenCalled();
+    expect(host.provider.stop).not.toHaveBeenCalled();
+    expect(messages.some((msg) => msg.transport === 'local' && msg.action === 'RESPONSE_DONE')).toBe(false);
   });
 
   it('runs a distinct forced pull after an in-flight non-forced pull while still pending', async () => {

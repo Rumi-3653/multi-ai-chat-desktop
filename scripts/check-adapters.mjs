@@ -12,7 +12,7 @@ const validate = ajv.compile(schema);
 const expected = {
   chatgpt: {
     schemaVersion: 1,
-    adapterVersion: 7,
+    adapterVersion: 9,
     urls: {
       app: 'https://chatgpt.com',
       login: 'https://chatgpt.com/auth/login',
@@ -22,17 +22,17 @@ const expected = {
     inputStrategy: 'prosemirror-paste',
     doneDelayMs: 3000,
     chunkDebounceMs: 800,
-    inputSelectors: ['#prompt-textarea', '[id="prompt-textarea"]', 'div[contenteditable="true"][data-placeholder]'],
+    inputSelectors: ['.ProseMirror[contenteditable="true"]', '#prompt-textarea', '[id="prompt-textarea"]', 'div[contenteditable="true"][data-placeholder]'],
     sendButtonSelectors: ['[data-testid="send-button"]', 'button[aria-label="Send prompt"]', 'button[aria-label="Send"]'],
-    responseSelectors: ['[data-message-author-role="assistant"] .markdown', '[data-message-author-role="assistant"]'],
-    loginDetectors: ['#prompt-textarea', '[data-testid="send-button"]'],
+    responseSelectors: ['[data-message-author-role="assistant"] .markdown', '[data-message-author-role="assistant"]', '[data-markdown-text-style="assistant-message"]:not([data-markdown-text-tone="tertiary"])'],
+    loginDetectors: ['.ProseMirror[contenteditable="true"]', '#prompt-textarea', '[data-testid="send-button"]'],
     loggedOutDetectors: ['[data-testid="login-button"]', '[data-testid="signup-button"]', '[data-testid="login-form"]'],
     thinkingDetectors: ['[data-testid="stop-button"]', 'button[aria-label="Stop generating"]', 'button[aria-label="Stop streaming"]', 'button[aria-label="Stop"]'],
     stopButtonSelectors: ['[data-testid="stop-button"]', 'button[aria-label="Stop generating"]', 'button[aria-label="Stop streaming"]', 'button[aria-label="Stop"]'],
   },
   claude: {
     schemaVersion: 1,
-    adapterVersion: 4,
+    adapterVersion: 5,
     urls: {
       app: 'https://claude.ai',
       login: 'https://claude.ai/login',
@@ -44,7 +44,7 @@ const expected = {
     chunkDebounceMs: 500,
     inputSelectors: ['.ProseMirror[contenteditable="true"]', '[contenteditable="true"].ProseMirror', 'div.ProseMirror', 'fieldset div[contenteditable="true"]'],
     sendButtonSelectors: ['button[aria-label="Send Message"]', 'button[aria-label="Send message"]', 'button[aria-label="Send"]', 'fieldset button[type="button"]:last-of-type'],
-    responseSelectors: ['.font-claude-response', '[data-is-streaming] .font-claude-response', '.font-claude-message'],
+    responseSelectors: ['[data-cds="AssistantMessage"] [data-perf-reply-text]', '.font-claude-response', '[data-is-streaming] .font-claude-response', '.font-claude-message'],
     loginDetectors: ['.ProseMirror[contenteditable="true"]', '[contenteditable="true"].ProseMirror'],
     loggedOutDetectors: ['input[type="email"]', 'input[autocomplete="email"]'],
     thinkingDetectors: ['[data-is-streaming="true"]', 'button[aria-label="Stop Response"]', 'button[aria-label="Stop response"]', 'button[aria-label="Stop"]'],
@@ -72,7 +72,7 @@ const expected = {
   },
   grok: {
     schemaVersion: 2,
-    adapterVersion: 7,
+    adapterVersion: 8,
     urls: {
       app: 'https://grok.com',
       login: 'https://grok.com',
@@ -86,9 +86,54 @@ const expected = {
     sendButtonSelectors: ['button[data-testid="chat-submit"]', 'button[aria-label="Submit"]', 'form button[type="submit"]', 'button[type="submit"]'],
     responseSelectors: ['[data-testid="assistant-message"] .response-content-markdown', '[data-testid="assistant-message"]', '.response-content-markdown', '.message-bubble.assistant'],
     loginDetectors: ['[data-testid="chat-input"] .ProseMirror[contenteditable="true"]', '.ProseMirror[contenteditable="true"]', '[data-testid="chat-submit"]'],
-    loggedOutDetectors: [{ selector: 'button', textIncludes: 'Sign in' }, { selector: 'button', textIncludes: 'Sign up' }, { selector: 'button', textIncludes: 'Log in' }, { selector: 'button', textIncludes: '登入' }, { selector: 'button', textIncludes: '註冊' }, { selector: 'button', textIncludes: '登录' }, { selector: 'button', textIncludes: '注册' }, { selector: 'button', textIncludes: 'ログイン' }, { selector: 'button', textIncludes: '登録' }, { selector: 'button', textIncludes: 'Anmelden' }, { selector: 'button', textIncludes: 'Registrieren' }],
+    loggedOutDetectors: [{ selector: 'button', textIncludes: 'Sign in' }, { selector: 'button', textIncludes: 'Sign up' }, { selector: 'button', textIncludes: 'Log in' }, { selector: 'button', textIncludes: '登入' }, { selector: 'button', textIncludes: '註冊' }, { selector: 'button', textIncludes: '登录' }, { selector: 'button', textIncludes: '注册' }, { selector: 'button', textIncludes: 'ログイン' }, { selector: 'button', textIncludes: '登録' }, { selector: 'button', textIncludes: 'Anmelden' }, { selector: 'button', textIncludes: 'Registrieren' }, '[data-testid="anon-paywall-sign-up-card"]', 'a[href^="/sign-in"]', 'a[href^="/sign-up"]'],
     thinkingDetectors: ['button[data-testid="chat-stop"]', 'button[aria-label="Stop"]', 'button[aria-label="Stop generating"]', 'button[aria-label="Stop response"]', '[data-streaming="true"]', { selector: '.thinking-container', textIncludes: 'Thinking', textExcludes: 'Thought for' }],
     stopButtonSelectors: ['button[data-testid="chat-stop"]', 'button[aria-label="Stop"]', 'button[aria-label="Stop generating"]', 'button[aria-label="Stop response"]'],
+  },
+  meta: {
+    schemaVersion: 1,
+    adapterVersion: 3,
+    urls: {
+      app: 'https://www.meta.ai',
+      login: 'https://www.meta.ai',
+      match: ['www.meta.ai/*', 'meta.ai/*'],
+      ssoMatch: [
+        'auth.meta.com/*',
+        'auth.meta.ai/*',
+        'www.facebook.com/*',
+        'm.facebook.com/*',
+        'facebook.com/*',
+        'www.instagram.com/*',
+        'instagram.com/*',
+      ],
+    },
+    inputStrategy: 'default',
+    doneDelayMs: 5000,
+    chunkDebounceMs: 600,
+    inputSelectors: [
+      'input[aria-label="Ask Meta AI"]',
+      'textarea[aria-label="Ask Meta AI"]',
+      'textarea[data-ecto-composer-prehydration-input]',
+      '[contenteditable="true"][aria-label="Ask Meta AI"]',
+      '[contenteditable="true"][role="textbox"]',
+    ],
+    sendButtonSelectors: ['[data-testid="composer-send-button"]', 'button[aria-label="Send"]'],
+    responseSelectors: ['[data-message-item]:not([data-user-message])', '[data-testid="assistant-message"]'],
+    loginDetectors: [
+      'input[aria-label="Ask Meta AI"]',
+      'textarea[aria-label="Ask Meta AI"]',
+      'textarea[data-ecto-composer-prehydration-input]',
+      '[contenteditable="true"][aria-label="Ask Meta AI"]',
+      '[contenteditable="true"][role="textbox"]',
+      'button[aria-label="Send"]',
+    ],
+    loggedOutDetectors: [
+      '[inert] input[aria-label="Ask Meta AI"]',
+      '[inert] textarea[data-ecto-composer-prehydration-input]',
+      '[data-testid="login-button"]',
+    ],
+    thinkingDetectors: ['[data-testid="composer-stop-button"]', 'button[aria-label="Stop"]'],
+    stopButtonSelectors: ['[data-testid="composer-stop-button"]', 'button[aria-label="Stop"]'],
   },
 };
 
@@ -136,4 +181,42 @@ if (validate({ ...grokAdapter, loggedOutDetectors: [{ selector: 'button', textIn
   throw new Error('schema unexpectedly accepted an empty detector text filter');
 }
 
-console.log('Adapter schema and SPEC section 5.1 seed checks passed.');
+// Meta app surface stays on meta.ai. Facebook/Instagram are SSO-only so a live Log in
+// redirect stays in the isolated Meta profile instead of the system browser.
+const metaAdapter = JSON.parse(await readFile(path.join(adapterDir, 'meta.json'), 'utf8'));
+assertEqual(metaAdapter.urls.match, ['www.meta.ai/*', 'meta.ai/*'], 'meta.initialSeed.appScopes');
+assertEqual(
+  metaAdapter.urls.ssoMatch,
+  [
+    'auth.meta.com/*',
+    'auth.meta.ai/*',
+    'www.facebook.com/*',
+    'm.facebook.com/*',
+    'facebook.com/*',
+    'www.instagram.com/*',
+    'instagram.com/*',
+  ],
+  'meta.initialSeed.ssoScopes',
+);
+assertEqual(
+  metaAdapter.responseSelectors,
+  ['[data-message-item]:not([data-user-message])', '[data-testid="assistant-message"]'],
+  'meta.initialSeed.responseSelectors',
+);
+assertEqual(
+  metaAdapter.thinkingDetectors,
+  ['[data-testid="composer-stop-button"]', 'button[aria-label="Stop"]'],
+  'meta.initialSeed.thinkingDetectors',
+);
+assertEqual(
+  metaAdapter.stopButtonSelectors,
+  ['[data-testid="composer-stop-button"]', 'button[aria-label="Stop"]'],
+  'meta.initialSeed.stopButtonSelectors',
+);
+assertEqual(
+  metaAdapter.timing,
+  { doneDelayMs: 5000, chunkDebounceMs: 600, statusIntervalMs: 10000, backupPollMs: 3000 },
+  'meta.initialSeed.timing',
+);
+
+console.log('Adapter schema and bundled seed checks passed.');

@@ -1,5 +1,6 @@
-import { AI_PROVIDERS } from '../../shared/constants';
+import { AI_PROVIDERS, ALL_AI_PROVIDERS } from '../../shared/constants';
 import type { AIProvider, BridgeMessage, ChatMode, ProviderState } from '../../shared/types';
+import type { StepTimeoutEvent } from '../workflow/stepTimeout';
 import {
   normalizeAdapterStatus,
   normalizeBridgeStatus,
@@ -46,7 +47,7 @@ export interface NavBlockedLike {
   host: string;
 }
 
-const PROVIDERS = Object.keys(AI_PROVIDERS) as AIProvider[];
+const PROVIDERS: readonly AIProvider[] = ALL_AI_PROVIDERS;
 const SENSITIVE_DETAIL_KEYS = new Set([
   'text',
   'prompt',
@@ -56,6 +57,7 @@ const SENSITIVE_DETAIL_KEYS = new Set([
   'payload',
   'token',
   'secret',
+  'apikey',
   'cookie',
   'cookies',
   'session',
@@ -192,18 +194,23 @@ export function eventFromSnapshotPersistenceFailure(snapshotId: string, reason: 
   };
 }
 
-export function eventFromStepTimeout(event: { provider: string; remainingMs: number; timedOut: boolean }): EventLogInput {
+export function eventFromStepTimeout(event: StepTimeoutEvent): EventLogInput {
   const provider = isAIProvider(event.provider) ? event.provider : undefined;
   const name = provider ? providerName(provider) : event.provider;
+  const failureKind = event.failureKind ?? 'timeout';
   return {
     provider,
     kind: event.timedOut ? 'workflow-error' : 'workflow-step',
     summary: event.timedOut
-      ? `${name} workflow step timed out`
+      ? failureKind === 'provider-error'
+        ? `${name} workflow step failed with a provider error`
+        : `${name} workflow step timed out`
       : `Waiting on ${name} (${Math.ceil(event.remainingMs / 1000)}s remaining)`,
     detail: {
       remainingMs: event.remainingMs,
-      timedOut: event.timedOut,
+      failureKind,
+      ...(event.recoveryDetail ? { recoveryDetail: event.recoveryDetail } : {}),
+      ...(failureKind === 'timeout' ? { timedOut: event.timedOut } : {}),
     },
   };
 }
@@ -271,6 +278,8 @@ function statusEvent(message: BridgeMessage): EventLogInput | undefined {
   const provider = safeProvider(message.provider);
   if (!provider) return undefined;
   const payload = recordPayload(message.payload);
+  const fillEvent = composerFillEvent(provider, message, payload);
+  if (fillEvent) return fillEvent;
   const parts: string[] = [];
   const dom = optionalStatus(payload, 'dom', normalizeDomStatus);
   const login = optionalStatus(payload, 'login', normalizeLoginStatus);
@@ -303,6 +312,39 @@ function statusEvent(message: BridgeMessage): EventLogInput | undefined {
       doneReady: doneReady ?? null,
     },
   };
+}
+
+function composerFillEvent(
+  provider: AIProvider,
+  message: BridgeMessage,
+  payload: Record<string, unknown> | undefined,
+): EventLogInput | undefined {
+  const fill = stringProp(payload, 'fill');
+  if (fill !== 'start' && fill !== 'done') return undefined;
+  const fillChars = nonNegativeNumber(payload, 'fillChars');
+  const fillMs = nonNegativeNumber(payload, 'fillMs');
+  if (fillChars === undefined) return undefined;
+  if (fill === 'done' && fillMs === undefined) return undefined;
+  const name = providerName(provider);
+  return {
+    provider,
+    kind: 'provider-state',
+    summary:
+      fill === 'start'
+        ? `${name} composer fill started (${fillChars} chars)`
+        : `${name} composer fill finished (${fillChars} chars in ${fillMs} ms)`,
+    detail: {
+      ...commonMessageDetail(message),
+      fill,
+      fillChars,
+      ...(fill === 'done' && fillMs !== undefined ? { fillMs } : {}),
+    },
+  };
+}
+
+function nonNegativeNumber(record: Record<string, unknown> | undefined, key: string): number | undefined {
+  const value = numberProp(record, key);
+  return value !== undefined && value >= 0 ? value : undefined;
 }
 
 function responseEvent(message: BridgeMessage): EventLogInput | undefined {

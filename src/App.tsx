@@ -96,7 +96,13 @@ import { preflightFromResult, type PreflightSubject } from './ui/preflightFromRe
 import { processingAfterSend, processingAfterSettle, processingAfterWorkflowStatus } from './ui/processing';
 import { Resizer } from './ui/Resizer';
 import { SettingsModal } from './ui/SettingsModal';
-import { defaultSettings, mergeSettings, normalizeSettings, type AppSettings } from './ui/settingsModel';
+import {
+  activeProvidersForStandby,
+  defaultSettings,
+  mergeSettings,
+  normalizeSettings,
+  type AppSettings,
+} from './ui/settingsModel';
 import {
   clearStartupSessionCheckpointNotice,
   loadStartupSessionCheckpointNotice,
@@ -129,7 +135,7 @@ import {
   eventFromWorkflowStart,
 } from './diagnostics/eventLog';
 import { recordEventLog } from './diagnostics/eventLogStore';
-import { ModalDialog } from './ui/ModalDialog';
+import { ReportPreviewDialog } from './ui/ReportPreviewDialog';
 
 interface Bubble {
   id: string;
@@ -307,6 +313,7 @@ export default function App() {
   const [checkpoint, setCheckpoint] = useState<PendingCheckpoint | undefined>();
   const [checkpointDraft, setCheckpointDraft] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
+  const [preflightLoginPending, setPreflightLoginPending] = useState(false);
   const [preflight, setPreflight] = useState<{ mode: PreflightSubject; result: PreflightResult } | undefined>();
   const [stepTimeout, setStepTimeout] = useState<StepTimeoutDialogState | undefined>();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -365,9 +372,15 @@ export default function App() {
   );
   const pendingProviderResetRef = useRef<Set<AIProvider>>(new Set());
   const providerSessionResetAttemptRef = useRef(0);
+  const workflowExecutionGenerationRef = useRef(0);
+  const workflowExecutionTailRef = useRef<Promise<void>>(Promise.resolve());
   const pullBridge = useRef(new Map<AIProvider, PullBridgeState>());
   const replayPanelRef = useRef<ReplayPanel | null>(null);
   const targets = targetSelection.targets;
+  const activeProviders = useMemo(
+    () => activeProvidersForStandby(appSettings.standbyProvider),
+    [appSettings.standbyProvider],
+  );
   const centeredProvider = useMemo(() => centerPresentationProvider(presentation), [presentation]);
   const presentationHidden = useMemo(() => {
     const next = new Set(centerHidden);
@@ -386,7 +399,7 @@ export default function App() {
     return [centered];
   }, [centerSurface, modalHiddenProviders, presentation, states]);
   const hasFreeModeTargets = useMemo(() => hasEffectiveFreeModeTargets(targets, states), [states, targets]);
-  const anySendableTargets = useMemo(() => defaultTargets(states, PROVIDERS), [states]);
+  const anySendableTargets = useMemo(() => defaultTargets(states, activeProviders), [activeProviders, states]);
   const requiredModeProviders = useMemo(() => {
     const roles = defaultRolesForPreset(mode, presetId, appSettings.modeRoles);
     return roles
@@ -398,13 +411,16 @@ export default function App() {
     [requiredModeProviders, states],
   );
   const missingModeProviderCount = Math.max(0, requiredModeProviders.length - readyModeProviders.length);
-  const noSendableProviders = presetId === 'brainstorm'
+  const noSendableProviders = !settingsLoaded || (presetId === 'brainstorm'
     ? readyModeProviders.length === 0
     : mode === 'free'
       ? !hasFreeModeTargets
-      : anySendableTargets.length === 0;
+      : anySendableTargets.length === 0);
   const modeSendBlocked = (mode !== 'free' || presetId === 'brainstorm') && missingModeProviderCount > 0;
-  const openProviders = useMemo(() => PROVIDERS.filter((provider) => states[provider].webview === 'loaded'), [states]);
+  const openProviders = useMemo(
+    () => activeProviders.filter((provider) => states[provider].webview === 'loaded'),
+    [activeProviders, states],
+  );
   const latestCenterBubble = useMemo(() => {
     if (!centeredProvider) return undefined;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -417,7 +433,7 @@ export default function App() {
   const centerTextFinal = latestCenterBubble?.final === true;
 
   const overlayGuardOpen =
-    Boolean(preflight) || Boolean(stepTimeout?.timedOut) || settingsOpen || Boolean(reportPreview) || processTraceDetailOpen || messagesMaximized;
+    (Boolean(preflight) && !preflightLoginPending) || Boolean(stepTimeout?.timedOut) || settingsOpen || Boolean(reportPreview) || processTraceDetailOpen || messagesMaximized;
   const manualFocusIdlePaused = Boolean(checkpoint) || Boolean(stepTimeout);
   overlayGuardOpenRef.current = overlayGuardOpen;
 
@@ -618,6 +634,22 @@ export default function App() {
     setLanguage(next.language);
     await host.settings.set(next);
   }, [setLanguage]);
+
+  useEffect(() => {
+    setTargetSelection((current) => {
+      const nextTargets = current.userTouched
+        ? current.targets.filter((provider) => activeProviders.includes(provider))
+        : [...activeProviders];
+      if (
+        current.defaultsInitialized &&
+        nextTargets.length === current.targets.length &&
+        nextTargets.every((provider, index) => provider === current.targets[index])
+      ) {
+        return current;
+      }
+      return { ...current, targets: nextTargets, defaultsInitialized: true };
+    });
+  }, [activeProviders]);
 
   useEffect(() => {
     let disposed = false;
@@ -1103,6 +1135,7 @@ export default function App() {
 
   const changeProviderPresentation = useCallback(
     async (provider: AIProvider, state: WebviewPresentationState) => {
+      if (!activeProvidersForStandby(settingsRef.current.standbyProvider).includes(provider)) return;
       const generation = beginPresentationTransition(provider);
       const next = setProviderPresentation(presentationRef.current, provider, state);
       if (state === 'center') startCenterTransitionInFlight(provider, generation);
@@ -1202,6 +1235,9 @@ export default function App() {
 
   const forceProviderNativeCenter = useCallback(
     async (provider: AIProvider) => {
+      if (!activeProvidersForStandby(settingsRef.current.standbyProvider).includes(provider)) {
+        throw new Error(`${provider} is configured as the standby provider`);
+      }
       forcedNativeCenterProviderRef.current = provider;
       setCenterSurfaceMode('native');
       markManualFocusControl(provider);
@@ -1341,12 +1377,13 @@ export default function App() {
       !settingsLoaded ||
       !connectionSnapshotLoaded ||
       !initialRestoreComplete ||
+      settingsOpen ||
       openProviders.join('|') === settingsRef.current.openProviders.join('|')
     ) {
       return;
     }
     void persistSettingsPatch({ openProviders });
-  }, [connectionSnapshotLoaded, initialRestoreComplete, openProviders, persistSettingsPatch, settingsLoaded]);
+  }, [connectionSnapshotLoaded, initialRestoreComplete, openProviders, persistSettingsPatch, settingsLoaded, settingsOpen]);
 
   useEffect(() => {
     const onResize = () => {
@@ -1415,49 +1452,63 @@ export default function App() {
       ? preparedWorkflowTargets ?? freeModeTargets(targets, statesRef.current)
       : undefined;
     if (workflowTargets?.length === 0) return;
-    if (mode === 'free') {
-      const brainstormRoles = brainstorm ? defaultRolesForPreset(mode, presetId, settingsRef.current.modeRoles) : undefined;
-      autoFocusRunCandidate(brainstormRoles ? Object.values(brainstormRoles)[0] : workflowTargets?.[0]);
-    }
-    const replayContext =
-      replayContextSessionRef.current === activeSessionId ? buildConversationReplayContext(messages) : undefined;
-    setMessages((current) => [
-      ...current,
-      { id: createConversationMessageId('user'), role: 'user', content: trimmed, final: true },
-    ]);
-    setIsProcessing(processingAfterSend());
-    setProcessTrace(createProcessTrace(mode, workflowTargets ?? [], localeRef.current, presetId));
-    const workflowStartedAt = Date.now();
-    const snapshotSettings = settingsRef.current;
-    const workflowRoles = defaultRolesForPreset(mode, presetId, snapshotSettings.modeRoles);
-    recordEventLog(eventFromWorkflowStart(mode, trimmed.length, workflowTargets?.length));
-    const result = await runWorkflow({
-      text: trimmed,
-      context: replayContext,
-      mode,
-      presetId,
-      roles: workflowRoles,
-      targets: workflowTargets,
-      locale: localeRef.current,
-      snapshotPersistence: snapshotSettings.snapshotPersistence,
-      snapshotRedactionTier: snapshotSettings.snapshotRedactionTier,
-      responseLanguagePolicy: createResponseLanguagePolicy(snapshotSettings.responseLanguage, localeRef.current),
+    const previousWorkflowExecution = workflowExecutionTailRef.current;
+    let releaseWorkflowExecution = () => {};
+    workflowExecutionTailRef.current = new Promise<void>((resolve) => {
+      releaseWorkflowExecution = resolve;
     });
-    const blockedPreflight = preflightFromResult(mode, result, presetId);
-    if (result.ok) replayContextSessionRef.current = undefined;
-    if (blockedPreflight) {
-      recordEventLog(
-        eventFromWorkflowPreflightBlocked(mode, blockedPreflight.result.unavailable.length + blockedPreflight.result.aliased.length),
-      );
-      setPreflight(blockedPreflight);
-      setProcessTrace((current) => (current?.steps.length === 0 ? undefined : current));
+    await previousWorkflowExecution;
+    try {
+      const workflowExecutionGeneration = workflowExecutionGenerationRef.current + 1;
+      workflowExecutionGenerationRef.current = workflowExecutionGeneration;
+      if (mode === 'free') {
+        const brainstormRoles = brainstorm ? defaultRolesForPreset(mode, presetId, settingsRef.current.modeRoles) : undefined;
+        autoFocusRunCandidate(brainstormRoles ? Object.values(brainstormRoles)[0] : workflowTargets?.[0]);
+      }
+      const replayContext =
+        replayContextSessionRef.current === activeSessionId ? buildConversationReplayContext(messages) : undefined;
+      setMessages((current) => [
+        ...current,
+        { id: createConversationMessageId('user'), role: 'user', content: trimmed, final: true },
+      ]);
+      setIsProcessing(processingAfterSend());
+      setProcessTrace(createProcessTrace(mode, workflowTargets ?? [], localeRef.current, presetId));
+      const workflowStartedAt = Date.now();
+      const snapshotSettings = settingsRef.current;
+      const workflowRoles = defaultRolesForPreset(mode, presetId, snapshotSettings.modeRoles);
+      recordEventLog(eventFromWorkflowStart(mode, trimmed.length, workflowTargets?.length));
+      const result = await runWorkflow({
+        text: trimmed,
+        context: replayContext,
+        mode,
+        presetId,
+        roles: workflowRoles,
+        targets: workflowTargets,
+        activeProviders: activeProvidersForStandby(snapshotSettings.standbyProvider),
+        locale: localeRef.current,
+        snapshotPersistence: snapshotSettings.snapshotPersistence,
+        snapshotRedactionTier: snapshotSettings.snapshotRedactionTier,
+        responseLanguagePolicy: createResponseLanguagePolicy(snapshotSettings.responseLanguage, localeRef.current),
+      });
+      if (workflowExecutionGeneration !== workflowExecutionGenerationRef.current) return;
+      const blockedPreflight = preflightFromResult(mode, result, presetId);
+      if (result.ok) replayContextSessionRef.current = undefined;
+      if (blockedPreflight) {
+        recordEventLog(
+          eventFromWorkflowPreflightBlocked(mode, blockedPreflight.result.unavailable.length + blockedPreflight.result.aliased.length),
+        );
+        setPreflight(blockedPreflight);
+        setProcessTrace((current) => (current?.steps.length === 0 ? undefined : current));
+      }
+      recordEventLog(eventFromWorkflowSettled(mode, Date.now() - workflowStartedAt));
+      setStepTimeout(undefined);
+      setCheckpoint(undefined);
+      setCheckpointDraft('');
+      activeResponses.current.clear();
+      setIsProcessing(processingAfterSettle());
+    } finally {
+      releaseWorkflowExecution();
     }
-    recordEventLog(eventFromWorkflowSettled(mode, Date.now() - workflowStartedAt));
-    setStepTimeout(undefined);
-    setCheckpoint(undefined);
-    setCheckpointDraft('');
-    activeResponses.current.clear();
-    setIsProcessing(processingAfterSettle());
   };
 
   const send = async (trimmed: string): Promise<boolean> => {
@@ -1524,7 +1575,11 @@ export default function App() {
     const serialGraph = brainstorm ? workflowGraphs.brainstorm : serialMode ? workflowGraphs[serialMode] : undefined;
     if (serialGraph) {
       try {
-        const result = await preflightGraph(serialGraph, workflowRoles);
+        const result = await preflightGraph(
+          serialGraph,
+          workflowRoles,
+          activeProvidersForStandby(settingsRef.current.standbyProvider),
+        );
         if (!result.ok) {
           recordEventLog(eventFromWorkflowPreflightBlocked(mode, result.unavailable.length + result.aliased.length));
           setPreflight({ mode: brainstorm ? 'brainstorm' : serialMode!, result });
@@ -1605,12 +1660,12 @@ export default function App() {
     setWorkflowStatus('');
     setProcessTrace(undefined);
     setReplayDrawerOpen(false);
-    setTargetSelection({ targets: [...DEFAULT_FREE_TARGET_PROVIDERS], defaultsInitialized: true, userTouched: false });
+    setTargetSelection({ targets: [...activeProviders], defaultsInitialized: true, userTouched: false });
     activeResponses.current.clear();
     pendingProviderResetRef.current = new Set(
-      PROVIDERS.filter((provider) => statesRef.current[provider].webview === 'loaded'),
+      activeProviders.filter((provider) => statesRef.current[provider].webview === 'loaded'),
     );
-  }, [activeSessionId, isProcessing, messages, mode, presetId, sessions]);
+  }, [activeProviders, activeSessionId, isProcessing, messages, mode, presetId, sessions]);
 
   const selectConversationSession = useCallback(
     (session: ConversationSession) => {
@@ -1624,15 +1679,15 @@ export default function App() {
       setWorkflowStatus('');
       setProcessTrace(undefined);
       setReplayDrawerOpen(false);
-      setTargetSelection({ targets: [...DEFAULT_FREE_TARGET_PROVIDERS], defaultsInitialized: true, userTouched: false });
+      setTargetSelection({ targets: [...activeProviders], defaultsInitialized: true, userTouched: false });
       activeResponses.current.clear();
       // 切換歷史只換本地畫面，保留 provider webview 原連線（不重連）讓使用者能繼續瀏覽；
       // 遠端 thread 仍屬於前一個 session，真正送出前 executeSend 會先建立乾淨 provider session。
       pendingProviderResetRef.current = new Set(
-        PROVIDERS.filter((provider) => statesRef.current[provider].webview === 'loaded'),
+        activeProviders.filter((provider) => statesRef.current[provider].webview === 'loaded'),
       );
     },
-    [activeSessionId, isProcessing],
+    [activeProviders, activeSessionId, isProcessing],
   );
 
   const deleteConversationSession = useCallback(
@@ -1691,8 +1746,6 @@ export default function App() {
         const raw = await host.adapter.reportBroken(provider);
         const digest = JSON.parse(raw) as ReportDigest;
         setReportPreview({ provider, digest, body: formatReportBody(digest) });
-      } catch (error) {
-        setAdapterNotice({ provider, kind: 'report-failed', message: String(error) });
       } finally {
         setReportBusy(false);
       }
@@ -1705,9 +1758,6 @@ export default function App() {
     setReportBusy(true);
     try {
       await host.adapter.openIssue(reportPreview.provider, reportPreview.body);
-      setReportPreview(null);
-    } catch (error) {
-      setAdapterNotice({ provider: reportPreview.provider, kind: 'report-failed', message: String(error) });
     } finally {
       setReportBusy(false);
     }
@@ -1754,6 +1804,9 @@ export default function App() {
 
   const openProviderLogin = useCallback(
     async (provider: AIProvider) => {
+      if (!activeProvidersForStandby(settingsRef.current.standbyProvider).includes(provider)) {
+        throw new Error(`${provider} is configured as the standby provider`);
+      }
       setMessagesMaximized(false);
       for (let attempt = 0; attempt < 8 && overlayGuardOpenRef.current; attempt += 1) {
         await nextAnimationFrame();
@@ -1768,17 +1821,44 @@ export default function App() {
 
   const openPreflightLogin = useCallback(
     async (provider: AIProvider) => {
-      setPreflight(undefined);
+      setPreflightLoginPending(true);
       try {
         await openProviderLogin(provider);
-      } catch {
-        setWorkflowStatus(translate('input.sendFailed'));
+      } finally {
+        setPreflightLoginPending(false);
       }
     },
-    [openProviderLogin, translate],
+    [openProviderLogin],
   );
 
   const applySavedSettings = (settings: AppSettings) => {
+    const previousStandby = settingsRef.current.standbyProvider;
+    const nextActiveProviders = activeProvidersForStandby(settings.standbyProvider);
+    if (previousStandby !== settings.standbyProvider) {
+      setTargetSelection((current) => {
+        if (!current.userTouched) {
+          return { targets: [...nextActiveProviders], defaultsInitialized: true, userTouched: false };
+        }
+        const nextTargets = Array.from(
+          new Set(
+            current.targets
+              .map((provider) => (provider === settings.standbyProvider ? previousStandby : provider))
+              .filter((provider) => nextActiveProviders.includes(provider)),
+          ),
+        );
+        return { ...current, targets: nextTargets, defaultsInitialized: true };
+      });
+      pendingRestore.current.delete(settings.standbyProvider);
+      pendingProviderResetRef.current.delete(settings.standbyProvider);
+      setUserHidden((current) => {
+        const next = new Set(current);
+        next.delete(settings.standbyProvider);
+        return next;
+      });
+      if (statesRef.current[settings.standbyProvider].webview !== 'none') {
+        void host.provider.close(settings.standbyProvider).catch(() => undefined);
+      }
+    }
     settingsRef.current = settings;
     presentationRef.current = settings.presentation;
     setAppSettings(settings);
@@ -1795,10 +1875,10 @@ export default function App() {
       setPresetId(nextPreset.id);
       setPresetDetailsId((current) => (current === nextPreset.id ? undefined : nextPreset.id));
       if (nextPreset.id === 'brainstorm') {
-        setTargetSelection({ targets: [...DEFAULT_FREE_TARGET_PROVIDERS], defaultsInitialized: true, userTouched: false });
+        setTargetSelection({ targets: [...activeProviders], defaultsInitialized: true, userTouched: false });
       }
     },
-    [isProcessing],
+    [activeProviders, isProcessing],
   );
 
   const persistReplaySnapshot = useCallback((snapshot: ExecutionSnapshot) => {
@@ -1884,6 +1964,7 @@ export default function App() {
                 locale={locale}
                 states={states}
                 modeRoles={appSettings.modeRoles}
+                activeProviders={activeProviders}
                 disabled={isProcessing}
                 detailsPresetId={presetDetailsId}
                 layout="sidebar"
@@ -1892,7 +1973,7 @@ export default function App() {
                 <section className="mt-2 rounded border border-zinc-200 bg-white p-2 dark:border-zinc-800 dark:bg-zinc-950">
                   <div className="mb-2 text-xs font-semibold uppercase text-zinc-600 dark:text-zinc-400">{translate('input.sendSelectedProviders')}</div>
                   <div className="flex flex-wrap gap-1.5">
-                    <TargetChips providers={PROVIDERS} states={states} selected={targets} onChange={handleTargetsChange} disabled={isProcessing} locale={locale} />
+                    <TargetChips providers={activeProviders} states={states} selected={targets} onChange={handleTargetsChange} disabled={isProcessing} locale={locale} />
                   </div>
                 </section>
               ) : null}
@@ -1919,6 +2000,7 @@ export default function App() {
               ) : null}
             </section>
             <FocusPane
+              providers={activeProviders}
               centeredProvider={centeredProvider}
               scrollFocusedProvider={scrollFocusedProvider}
               states={states}
@@ -2047,10 +2129,12 @@ export default function App() {
               ref={replayPanelRef}
               locale={locale}
               responseLanguagePolicy={createResponseLanguagePolicy(appSettings.responseLanguage, locale)}
+              activeProviders={activeProviders}
               onReplayWillRun={prepareReplayTrace}
               onReplaySettled={settleReplayTrace}
               onSnapshotComplete={persistReplaySnapshot}
               onOpenLogin={openProviderLogin}
+              onOpenSettings={() => setSettingsOpen(true)}
             />
           </div>
           {sessionCheckpointNotice ? (
@@ -2106,7 +2190,13 @@ export default function App() {
       {preflight ? (
         <PreflightDialog
           model={buildPreflightDialogModel(preflight.mode, preflight.result, states, locale)}
-          onOpenLogin={(provider) => void openPreflightLogin(provider)}
+          hidden={preflightLoginPending}
+          activeProviders={activeProviders}
+          onOpenLogin={openPreflightLogin}
+          onOpenSettings={() => {
+            setPreflight(undefined);
+            setSettingsOpen(true);
+          }}
           onClose={() => setPreflight(undefined)}
           onSwitchMode={() => {
             setMode('free');
@@ -2123,6 +2213,7 @@ export default function App() {
         focusPaneWidth={focusPaneWidth}
         presentation={presentation}
         providerStates={states}
+        providerSelectionDisabled={isProcessing}
         activeModeRoleSettings={presetId === 'brainstorm' ? 'roundtable' : mode === 'free' ? undefined : mode}
         onClose={() => setSettingsOpen(false)}
         onSaved={applySavedSettings}
@@ -2131,78 +2222,12 @@ export default function App() {
         <ReportPreviewDialog
           preview={reportPreview}
           busy={reportBusy}
-          onOpenIssue={() => void openReportIssue()}
+          onOpenIssue={openReportIssue}
           onCancel={() => setReportPreview(null)}
           locale={locale}
         />
       ) : null}
     </main>
-  );
-}
-
-function ReportPreviewDialog({
-  preview,
-  busy,
-  onOpenIssue,
-  onCancel,
-  locale,
-}: {
-  preview: { provider: AIProvider; digest: ReportDigest; body: string };
-  busy: boolean;
-  onOpenIssue: () => void;
-  onCancel: () => void;
-  locale: Locale;
-}) {
-  const digest = preview.digest;
-  return (
-    <ModalDialog
-      titleId="report-preview-title"
-      onEscape={onCancel}
-      onBackdrop={onCancel}
-      panelClassName="max-h-[92vh] w-full max-w-2xl overflow-auto rounded-lg border border-zinc-300 bg-white p-5 shadow-2xl dark:border-zinc-700 dark:bg-zinc-950"
-    >
-        <div className="mb-4 border-b border-zinc-200 dark:border-zinc-800 pb-3">
-          <h2 id="report-preview-title" className="text-base font-semibold text-zinc-900 dark:text-zinc-100">{translateKey('reportPreview.title', locale)}</h2>
-        </div>
-        <div className="grid gap-2 text-xs text-zinc-700 dark:text-zinc-300 sm:grid-cols-2">
-          <div>
-            {translateKey('reportPreview.provider', locale)}: {digest.displayName} ({digest.provider})
-          </div>
-          <div>
-            {translateKey('reportPreview.adapterVersion', locale)}: {digest.adapterVersion}
-          </div>
-          <div>
-            {translateKey('reportPreview.appVersion', locale)}: {digest.appVersion}
-          </div>
-          <div>
-            {translateKey('reportPreview.path', locale)}: {digest.path}
-          </div>
-          <div className="sm:col-span-2">
-            {translateKey('reportPreview.firstMissingField', locale)}: {digest.firstMissingField ?? translateKey('reportPreview.none', locale)}
-          </div>
-        </div>
-        {!digest.firstMissingField ? (
-          <div className="mt-4 border border-sky-200 bg-sky-50 p-3 text-xs leading-relaxed text-sky-900 dark:border-sky-900 dark:bg-sky-950 dark:text-sky-100">
-            {translateKey('reportPreview.noStructuralFailure', locale)}
-          </div>
-        ) : null}
-        <pre className="mt-4 max-h-80 overflow-auto whitespace-pre-wrap border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 p-3 text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
-          {preview.body}
-        </pre>
-        <div className="mt-5 flex items-center justify-end gap-2 border-t border-zinc-200 dark:border-zinc-800 pt-4">
-          <button type="button" className="px-3 py-1.5 text-sm text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100" onClick={onCancel}>
-            {translateKey('reportPreview.cancel', locale)}
-          </button>
-          <button
-            type="button"
-            className="border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950 px-3 py-1.5 text-sm text-emerald-700 dark:text-emerald-100 hover:bg-emerald-100 dark:hover:bg-emerald-900 disabled:cursor-not-allowed disabled:opacity-50"
-            onClick={onOpenIssue}
-            disabled={busy || !digest.firstMissingField}
-          >
-            {translateKey('reportPreview.openGithubIssue', locale)}
-          </button>
-        </div>
-    </ModalDialog>
   );
 }
 
@@ -2222,10 +2247,7 @@ function adapterNoticeText(notice: AdapterNotice): string {
   return `${provider}: ${notice.message || notice.kind}`;
 }
 
-// One transcript row. Provider polling replaces the `states` object every
-// POLL_PULL_MS, which re-renders ChatArea; memoising on the three values a row
-// actually reads keeps finished messages from re-parsing their Markdown.
-const TranscriptMessage = memo(function TranscriptMessage({
+export const ChatMessage = memo(function ChatMessage({
   message,
   locale,
   thinking,
@@ -2264,7 +2286,7 @@ const TranscriptMessage = memo(function TranscriptMessage({
   );
 });
 
-export function ChatArea({
+export const ChatArea = memo(function ChatArea({
   messages,
   locale,
   states,
@@ -2291,18 +2313,20 @@ export function ChatArea({
       {messages.map((message) => {
         const p = message.provider;
         const isProvider = typeof p === 'string' && p in AI_PROVIDERS;
+        const thinking = isProvider && !message.final && states[p as AIProvider]?.thinking === true;
+
         return (
-          <TranscriptMessage
+          <ChatMessage
             key={message.id}
             message={message}
             locale={locale}
-            thinking={isProvider && !message.final && states[p as AIProvider]?.thinking === true}
+            thinking={thinking}
           />
         );
       })}
     </div>
   );
-}
+});
 
 function modeFromReplayPlan(plan: ReplayPlan): ChatMode | undefined {
   const candidate = plan.graph?.mode ?? plan.graph?.id;

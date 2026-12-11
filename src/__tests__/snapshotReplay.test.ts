@@ -36,6 +36,7 @@ vi.mock('../host', () => ({
       send: vi.fn(),
       eval: vi.fn(),
       evalWithCallback: vi.fn(),
+      stop: vi.fn(() => Promise.resolve()),
     },
     connections: {
       get: vi.fn(),
@@ -148,7 +149,7 @@ describe('snapshot replay', () => {
   it('replays Brainstorm snapshots with the fixed four-seat rotation', () => {
     const snapshot = buildSnapshot({
       graphId: 'brainstorm',
-      graphVersion: 3,
+      graphVersion: 4,
       roleMap: { ...DEFAULT_ROUNDTABLE_ROLES },
       userQuestion: inlineRef('brainstorm question'),
       steps: [
@@ -167,18 +168,50 @@ describe('snapshot replay', () => {
     expect(plan.question).toBe('brainstorm question');
   });
 
-  it('blocks graph version mismatches unless the caller opts into the current graph', async () => {
-    const snapshot = buildSnapshot({ graphVersion: 2 });
+  it('blocks pre-recovery Brainstorm snapshots unless the caller opts into graph v4', () => {
+    const snapshot = buildSnapshot({
+      graphId: 'brainstorm',
+      graphVersion: 3,
+      roleMap: { ...DEFAULT_ROUNDTABLE_ROLES },
+      userQuestion: inlineRef('legacy brainstorm question'),
+    });
 
     expect(planReplay(snapshot)).toMatchObject({
       blocked: 'graph-version-mismatch',
-      detail: { snapshotVersion: 2, currentVersion: 3 },
+      detail: { snapshotVersion: 3, currentVersion: 4 },
+    });
+
+    const currentPlan = planReplay(snapshot, { replayWithCurrentGraph: true });
+    expect(currentPlan.blocked).toBeUndefined();
+    expect(currentPlan.graph).toBe(workflowGraphs.brainstorm);
+  });
+
+  it.each([
+    ['debate', 4, 5],
+    ['coding', 4, 5],
+    ['roundtable', 4, 5],
+    ['consult', 5, 6],
+  ] as const)('blocks interim %s snapshots after terminal error semantics are restored', (graphId, snapshotVersion, currentVersion) => {
+    const snapshot = buildSnapshot({ graphId, graphVersion: snapshotVersion });
+
+    expect(planReplay(snapshot)).toMatchObject({
+      blocked: 'graph-version-mismatch',
+      detail: { snapshotVersion, currentVersion },
+    });
+  });
+
+  it('blocks graph version mismatches unless the caller opts into the current graph', async () => {
+    const snapshot = buildSnapshot({ graphVersion: 4 });
+
+    expect(planReplay(snapshot)).toMatchObject({
+      blocked: 'graph-version-mismatch',
+      detail: { snapshotVersion: 4, currentVersion: 5 },
     });
 
     await expect(replaySnapshot({ snapshot }, {})).resolves.toEqual({
       ok: false,
       blocked: 'graph-version-mismatch',
-      detail: { snapshotVersion: 2, currentVersion: 3 },
+      detail: { snapshotVersion: 4, currentVersion: 5 },
     });
     expect(executeGraph).not.toHaveBeenCalled();
 
@@ -218,7 +251,7 @@ describe('snapshot replay', () => {
   it('uses the raw prompt-text userQuestion instead of rendered step inputs', () => {
     const snapshot = buildSnapshot({
       graphId: 'consult',
-      graphVersion: 4,
+      graphVersion: 6,
       redactionTier: 'prompt-text',
       roleMap: { first: 'chatgpt', second: 'grok', reviewer: 'claude', summary: 'gemini' },
       userQuestion: inlineRef('prompt text question', 'prompt-text'),
@@ -339,6 +372,97 @@ describe('snapshot replay', () => {
     );
   });
 
+  it('uses the current four-provider lineup when Meta AI is active during replay', async () => {
+    const activeProviders: AIProvider[] = ['chatgpt', 'claude', 'gemini', 'meta'];
+    vi.mocked(host.connections.get).mockResolvedValue([
+      ...activeProviders.map((provider) => state(provider)),
+      state('grok', false),
+    ]);
+    const snapshot = buildSnapshot({
+      graphId: 'free',
+      graphVersion: 2,
+      roleMap: {},
+      userQuestion: inlineRef('meta replay'),
+      steps: [],
+    });
+
+    await expect(replaySnapshot({ snapshot }, { activeProviders })).resolves.toMatchObject({ ok: true });
+
+    expect(executeGraph).toHaveBeenCalledWith(
+      workflowGraphs.free,
+      { text: 'meta replay', roles: {}, targets: activeProviders },
+      { onSnapshotComplete: undefined },
+    );
+  });
+
+  it('drops a historical free target that is now the standby provider', async () => {
+    const activeProviders: AIProvider[] = ['chatgpt', 'claude', 'gemini', 'meta'];
+    vi.mocked(host.connections.get).mockResolvedValue([
+      ...activeProviders.map((provider) => state(provider)),
+      state('grok'),
+    ]);
+    const snapshot = buildSnapshot({
+      graphId: 'free',
+      graphVersion: 2,
+      roleMap: {},
+      userQuestion: inlineRef('historical targets'),
+      steps: [
+        step('chatgpt-answer', { provider: 'chatgpt' }),
+        step('old-grok-answer', { provider: 'grok' }),
+        step('meta-answer', { provider: 'meta' }),
+      ],
+    });
+
+    await expect(replaySnapshot({ snapshot }, { activeProviders })).resolves.toMatchObject({ ok: true });
+
+    expect(planReplay(snapshot).targets).toEqual(['chatgpt', 'grok', 'meta']);
+    expect(executeGraph).toHaveBeenCalledWith(
+      workflowGraphs.free,
+      { text: 'historical targets', roles: {}, targets: ['chatgpt', 'meta'] },
+      { onSnapshotComplete: undefined },
+    );
+  });
+
+  it('blocks a historical debate standby role even when its last connection state is Ready', async () => {
+    const snapshot = buildSnapshot();
+    const originalRoleMap = { ...snapshot.roleMap };
+    await expect(replaySnapshot({ snapshot }, {
+      activeProviders: ['chatgpt', 'claude', 'gemini', 'meta'],
+    })).resolves.toEqual({
+      ok: false,
+      blocked: 'preflight',
+      preflight: { ok: false, unavailable: ['grok'], aliased: [] },
+    });
+    expect(snapshot.roleMap).toEqual(originalRoleMap);
+    expect(planReplay(snapshot).roles).toEqual(originalRoleMap);
+    expect(executeGraph).not.toHaveBeenCalled();
+    expect(host.provider.send).not.toHaveBeenCalled();
+  });
+
+  it.each(providers)('replays recorded Meta debate roles unchanged after replacing %s', async (standbyProvider) => {
+    const activeProviders = [...providers.filter((provider) => provider !== standbyProvider), 'meta' as const];
+    const roleMap = Object.fromEntries(Object.entries(DEFAULT_DEBATE_ROLES).map(([role, provider]) =>
+      [role, provider === standbyProvider ? 'meta' : provider],
+    )) as Record<string, AIProvider>;
+    const snapshot = buildSnapshot({ roleMap });
+    vi.mocked(host.connections.get).mockResolvedValue([...providers, 'meta' as const].map((provider) => state(provider)));
+
+    await expect(replaySnapshot({ snapshot }, { activeProviders })).resolves.toMatchObject({ ok: true, plan: { roles: roleMap } });
+
+    expect(vi.mocked(host.provider.send).mock.calls.map(([provider]) => provider)).toEqual(Object.values(roleMap));
+    expect(getLastSnapshot()?.roleMap).toEqual(roleMap);
+    expect(snapshot.roleMap).toEqual(roleMap);
+
+    vi.mocked(host.provider.send).mockClear();
+    await expect(replaySnapshot({ snapshot }, { activeProviders: providers })).resolves.toEqual({
+      ok: false,
+      blocked: 'preflight',
+      preflight: { ok: false, unavailable: ['meta'], aliased: [] },
+    });
+    expect(host.provider.send).not.toHaveBeenCalled();
+    expect(planReplay(snapshot).roles).toEqual(roleMap);
+  });
+
   it('exposes full-local prior outputs for comparison', () => {
     const snapshot = buildSnapshot({
       steps: [
@@ -390,6 +514,32 @@ describe('snapshot replay', () => {
       steps: [{}],
     });
     expect(captureReplayError(() => parseStoredSnapshot(badStepSchema))?.kind).toBe('schema');
+  });
+
+  it.each(['retired-provider', 'toString', 'constructor'])('rejects recorded role provider %s instead of substituting a default', async (provider) => {
+    const snapshot = buildSnapshot({
+      roleMap: { ...DEFAULT_DEBATE_ROLES, pro: provider as AIProvider },
+    });
+
+    expect(captureReplayError(() => parseStoredSnapshot(JSON.stringify(snapshot)))?.kind).toBe('schema');
+    expect(captureReplayError(() => planReplay(snapshot))?.kind).toBe('schema');
+    await expect(replaySnapshot({ snapshot })).rejects.toMatchObject({ kind: 'schema' });
+    expect(executeGraph).not.toHaveBeenCalled();
+    expect(host.provider.send).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unknown recorded free target instead of falling back to all active providers', async () => {
+    const snapshot = buildSnapshot({
+      graphId: 'free',
+      graphVersion: 2,
+      roleMap: {},
+      steps: [step('fanout:0', { provider: 'retired-provider' as AIProvider })],
+    });
+
+    expect(captureReplayError(() => parseStoredSnapshot(JSON.stringify(snapshot)))?.kind).toBe('schema');
+    await expect(replaySnapshot({ snapshot })).rejects.toMatchObject({ kind: 'schema' });
+    expect(executeGraph).not.toHaveBeenCalled();
+    expect(host.provider.send).not.toHaveBeenCalled();
   });
 
   it('returns not-found when durable snapshot load misses and does not execute', async () => {
@@ -495,12 +645,7 @@ describe('snapshot replay', () => {
     publishBridgeMessage({ v: 1, action: 'CANCEL_WORKFLOW', transport: 'local' });
 
     await expect(run).rejects.toThrow('Workflow cancelled by user');
-    await vi.waitFor(() =>
-      expect(host.provider.eval).toHaveBeenCalledWith(
-        DEFAULT_DEBATE_ROLES.pro,
-        "window.__MAC_ENGINE__ && typeof window.__MAC_ENGINE__.stop === 'function' && window.__MAC_ENGINE__.stop();",
-      ),
-    );
+    await vi.waitFor(() => expect(host.provider.stop).toHaveBeenCalledWith(DEFAULT_DEBATE_ROLES.pro));
     const sendCount = vi.mocked(host.provider.send).mock.calls.length;
     publishBridgeMessage(done(DEFAULT_DEBATE_ROLES.pro, 'late cancelled'));
     expect(vi.mocked(host.provider.send).mock.calls.length).toBe(sendCount);
@@ -513,7 +658,7 @@ function buildSnapshot(overrides: Partial<ExecutionSnapshot> = {}): ExecutionSna
   return {
     snapshotId: 'snapshot-source',
     graphId: 'debate',
-    graphVersion: 3,
+    graphVersion: 5,
     appVersion: '0.0.0-test',
     createdAt: '2026-07-06T00:00:00.000Z',
     completedAt: '2026-07-06T00:01:00.000Z',

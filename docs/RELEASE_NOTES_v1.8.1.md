@@ -1,4 +1,4 @@
-# v1.8.1 — Accurate Grok challenge status and four-provider defaults
+# v1.8.1: Accurate Grok challenge status and four-provider defaults
 
 ## Stable maintenance release / 正式維護版本
 
@@ -12,15 +12,15 @@ Multi-AI Chat Desktop `v1.8.1` 是聚焦於 provider 相容性與原始碼安全
 - Grok 專用、有界且唯讀的 host probe，即使頂層頁面標題仍為 `Grok`，也能辨識已知的內嵌 Turnstile 標記。
 - Detection runs only while the automation bridge is absent, does not mutate the provider document, and rejects stale probe results before reporting the provider as blocked.
 - 偵測只會在 automation bridge 尚未存在時執行，不會修改 provider document，且會拒絕過期的 probe 結果，再把 provider 回報為 blocked。
-- This resolves the actionable status-reporting portion of [#53](https://github.com/teddashh/multi-ai-chat-desktop/issues/53). It does not bypass Turnstile or make a system-browser login authenticate the app's isolated WebView profile.
-- 這解決了 [#53](https://github.com/teddashh/multi-ai-chat-desktop/issues/53) 中可處理的狀態回報問題；它不會繞過 Turnstile，也不會讓系統瀏覽器登入替 app 內隔離的 WebView profile 完成驗證。
+- This resolves the actionable status-reporting portion of [#53](https://github.com/TED-H-com/multi-ai-chat-desktop/issues/53). It does not bypass Turnstile or make a system-browser login authenticate the app's isolated WebView profile.
+- 這解決了 [#53](https://github.com/TED-H-com/multi-ai-chat-desktop/issues/53) 中可處理的狀態回報問題；它不會繞過 Turnstile，也不會讓系統瀏覽器登入替 app 內隔離的 WebView profile 完成驗證。
 
 ## Restored four-provider defaults / 恢復四家 provider 預設
 
 - Debate, Consult, Coding, Roundtable, and Brainstorm now assign ChatGPT, Claude, Gemini, and Grok once each in their built-in four-role or four-seat configurations.
 - 四方辯證、多方諮詢、Coding、道理辯證與腦力激盪的內建四角色／四席配置，現在都會讓 ChatGPT、Claude、Gemini、Grok 各擔任一次。
-- Exact v1.7–v1.8 three-provider defaults are upgraded once through the versioned settings migration. User-customized role maps remain unchanged.
-- 完全符合 v1.7–v1.8 三家 provider 舊預設的設定，會透過有版本的 settings migration 遷移一次；使用者自訂的角色配置保持不變。
+- Exact v1.7-v1.8 three-provider defaults are upgraded once through the versioned settings migration. User-customized role maps remain unchanged.
+- 完全符合 v1.7-v1.8 三家 provider 舊預設的設定，會透過有版本的 settings migration 遷移一次；使用者自訂的角色配置保持不變。
 - If Grok or another provider is unavailable, structured workflows stop at preflight and identify the unavailable provider. Users can complete login inside the app WebView or reassign the affected role.
 - 若 Grok 或其他 provider 無法使用，結構化 workflow 會在 preflight 停止並指出無法使用的 provider；使用者可在 app WebView 內完成登入，或重新指定受影響的角色。
 - Workflow graph versions were increased wherever default provider routing changed, preserving explicit snapshot/replay mismatch handling.
@@ -56,7 +56,7 @@ Multi-AI Chat Desktop `v1.8.1` 是聚焦於 provider 相容性與原始碼安全
 
 - Automated tests verify challenge detection policy; they do not execute or prove completion of a live third-party Turnstile challenge.
 - 自動化測試可驗證 challenge detection policy，但不會實際完成第三方 Turnstile，也不能證明 live challenge 可通過。
-- Stable publication still requires a Windows artifact smoke test and, on Apple Silicon, first launch plus login checks for all four providers—especially confirmation that Grok leaves Cloudflare verification. Artifact creation or CI packaging alone is not that evidence.
+- Stable publication still requires a Windows artifact smoke test and, on Apple Silicon, first launch plus login checks for all four providers, especially confirmation that Grok leaves Cloudflare verification. Artifact creation or CI packaging alone is not that evidence.
 - 正式發布仍需完成 Windows artifact smoke test；Apple Silicon 則需驗證首次啟動與四家 provider 登入，尤其必須確認 Grok 能離開 Cloudflare 驗證頁。只有產生 artifact 或通過 CI 封裝不算這項證據。
 - Windows artifacts remain unsigned and may trigger SmartScreen.
 - Windows 產物仍未簽章，可能觸發 SmartScreen。
@@ -67,4 +67,4 @@ Multi-AI Chat Desktop `v1.8.1` 是聚焦於 provider 相容性與原始碼安全
 - The current Tauri/Wry Linux GTK3 dependency graph retains the documented medium-severity `glib::VariantStrIter` advisory. The app does not directly call the affected API, and this release does not represent that upstream risk as fixed.
 - 目前 Tauri／Wry 的 Linux GTK3 dependency graph 仍保留已記錄的 medium-severity `glib::VariantStrIter` advisory；本 app 未直接呼叫受影響 API，本版也不會把這項上游風險宣稱為已修復。
 
-**Full changelog:** https://github.com/teddashh/multi-ai-chat-desktop/compare/v1.8.0...v1.8.1
+**Full changelog:** https://github.com/TED-H-com/multi-ai-chat-desktop/compare/v1.8.0...v1.8.1

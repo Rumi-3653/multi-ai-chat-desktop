@@ -5,6 +5,8 @@ import {
   eventFromBridgeMessage,
   eventFromNavBlocked,
   eventFromProviderSend,
+  eventFromProviderState,
+  eventFromStepTimeout,
   filterEventLogByProvider,
   formatEventLogText,
 } from '../diagnostics/eventLog';
@@ -90,6 +92,44 @@ describe('event log reducer', () => {
     },
   );
 
+  it('filters mixed diagnostics to Meta AI events and sanitized copy text without changing the source log', () => {
+    const responseText = '[Error: Meta guest session reached a provider gate]';
+    const event = eventFromBridgeMessage({
+      v: 1,
+      action: 'RESPONSE_DONE',
+      provider: 'meta',
+      payload: responseText,
+      transport: 'pull',
+    });
+
+    const otherProviders = ['chatgpt', 'claude', 'gemini', 'grok'] as const;
+    const mixedEvents: EventLogEvent[] = [
+      ...otherProviders.map((provider) => ({
+        ts: 100,
+        provider,
+        kind: 'provider-state' as const,
+        summary: `${provider}-only`,
+      })),
+      { ts: 200, kind: 'workflow-step', summary: 'global-only' },
+      { ts: 201, provider: 'meta', kind: 'provider-state', summary: 'Meta AI state: logged_out' },
+    ];
+    const events = Object.freeze(appendEvent(mixedEvents, event!, { now: () => 234 }));
+    const filtered = filterEventLogByProvider(events, 'meta');
+    const copied = formatEventLogText(filtered);
+
+    expect(filtered).toEqual([events[5], events[6]]);
+    expect(filtered[1]).toMatchObject({ provider: 'meta', kind: 'response-error' });
+    expect(filtered[1].summary).toBe(`Meta AI response error (${responseText.length} chars)`);
+    expect(copied).toContain('[Meta AI]');
+    expect(copied).toContain('Meta AI state: logged_out');
+    expect(copied).toContain('Meta AI response error');
+    for (const provider of otherProviders) expect(copied).not.toContain(`${provider}-only`);
+    expect(copied).not.toContain('global-only');
+    expect(copied).not.toContain(responseText);
+    expect(copied).not.toContain('guest session');
+    expect(filterEventLogByProvider(events, 'all')).toEqual([...mixedEvents, events[6]]);
+  });
+
   it('stores prompt length instead of prompt text', () => {
     const prompt = 'private user prompt';
     const events = appendEvent([], eventFromProviderSend('claude', prompt), { now: () => 456 });
@@ -110,6 +150,7 @@ describe('event log reducer', () => {
           text: 'secret text',
           prompt: 'secret prompt',
           body: 'secret body',
+          apiKey: 'secret key',
         },
       },
       { cap: 10 },
@@ -139,6 +180,59 @@ describe('event log reducer', () => {
     expect(events[0].detail).not.toHaveProperty('url');
     expect(events[0].detail).not.toHaveProperty('path');
     expect(events[0].detail).not.toHaveProperty('query');
+  });
+
+  it('logs provider errors as provider errors while legacy recovery events remain timeouts', () => {
+    const providerError = eventFromStepTimeout({
+      provider: 'chatgpt',
+      remainingMs: 0,
+      timedOut: true,
+      failureKind: 'provider-error',
+    });
+    const legacyTimeout = eventFromStepTimeout({ provider: 'chatgpt', remainingMs: 0, timedOut: true });
+
+    expect(providerError.summary).toBe('ChatGPT workflow step failed with a provider error');
+    expect(providerError.summary).not.toContain('timed out');
+    expect(providerError.detail).toMatchObject({ failureKind: 'provider-error' });
+    expect(providerError.detail).not.toHaveProperty('timedOut');
+    expect(legacyTimeout.summary).toBe('ChatGPT workflow step timed out');
+    expect(legacyTimeout.detail).toMatchObject({ failureKind: 'timeout', timedOut: true });
+  });
+
+  it('records composer fill advisories as character counts and drops prompt text', () => {
+    const prompt = 'UNIQUE_PROMPT_TOKEN';
+    const started = eventFromBridgeMessage({
+      v: 1,
+      action: 'STATUS_REPORT',
+      provider: 'meta',
+      bootId: 'boot-1',
+      seq: 4,
+      payload: { fill: 'start', fillChars: 21233, text: prompt, prompt, content: prompt },
+      transport: 'title',
+    });
+    const finished = eventFromBridgeMessage({
+      v: 1,
+      action: 'STATUS_REPORT',
+      provider: 'meta',
+      bootId: 'boot-1',
+      seq: 5,
+      payload: { fill: 'done', fillChars: 21233, fillMs: 73412, text: prompt, prompt },
+      transport: 'title',
+    });
+
+    expect(started?.summary).toBe('Meta AI composer fill started (21233 chars)');
+    expect(finished?.summary).toBe('Meta AI composer fill finished (21233 chars in 73412 ms)');
+    expect(started?.detail).toMatchObject({ fill: 'start', fillChars: 21233 });
+    expect(started?.detail).not.toHaveProperty('fillMs');
+    expect(finished?.detail).toMatchObject({ fill: 'done', fillChars: 21233, fillMs: 73412 });
+
+    recordEventLog(started);
+    recordEventLog(finished);
+    expect(JSON.stringify(getEventLogSnapshot())).not.toContain(prompt);
+    expect(getEventLogSnapshot().map((event) => event.summary)).toEqual([
+      'Meta AI composer fill started (21233 chars)',
+      'Meta AI composer fill finished (21233 chars in 73412 ms)',
+    ]);
   });
 
   it('formats only provider-filtered events when copying a filtered log', () => {
@@ -206,6 +300,62 @@ describe('event log reducer', () => {
       'ChatGPT state: ready',
       'ChatGPT state: thinking',
       'ChatGPT state: ready',
+    ]);
+  });
+
+  it('keeps the host-owned Grok stale reason in sanitized diagnostics', () => {
+    const event = eventFromProviderState({
+      provider: 'grok',
+      webview: 'loaded',
+      dom: 'unknown',
+      login: 'unknown',
+      thinking: false,
+      bridge: 'ok',
+      bridgeReason: 'grok_app_title_unconfirmed',
+      adapter: 'ok',
+      lastStatusAt: 1,
+    });
+
+    expect(event.detail).toMatchObject({ bridgeReason: 'grok_app_title_unconfirmed' });
+  });
+
+  it('coalesces interleaved bridge and connection heartbeats independently', () => {
+    const providerState = {
+      provider: 'chatgpt' as const,
+      webview: 'loaded' as const,
+      dom: 'ready' as const,
+      login: 'logged_in' as const,
+      thinking: false,
+      bridge: 'ok' as const,
+      adapter: 'ok' as const,
+      lastStatusAt: 1,
+    };
+    const statusReport = (seq: number, thinking = false) =>
+      eventFromBridgeMessage({
+        v: 1,
+        action: 'STATUS_REPORT',
+        provider: 'chatgpt',
+        bootId: 'boot-1',
+        seq,
+        payload: { dom: 'ready', login: 'logged_in', thinking },
+        transport: 'title',
+      });
+
+    recordEventLog(statusReport(1));
+    recordEventLog(eventFromProviderState(providerState));
+    recordEventLog(statusReport(2));
+    recordEventLog(eventFromProviderState({ ...providerState, lastStatusAt: 2 }));
+
+    expect(getEventLogSnapshot()).toHaveLength(2);
+
+    recordEventLog(statusReport(3, true));
+    recordEventLog(eventFromProviderState({ ...providerState, thinking: true, lastStatusAt: 3 }));
+
+    expect(getEventLogSnapshot().map((event) => event.summary)).toEqual([
+      'ChatGPT status: dom ready, login logged_in, thinking no',
+      'ChatGPT state: bridge ok, adapter ok, login logged_in, dom ready, thinking no',
+      'ChatGPT status: dom ready, login logged_in, thinking yes',
+      'ChatGPT state: bridge ok, adapter ok, login logged_in, dom ready, thinking yes',
     ]);
   });
 });
